@@ -1,0 +1,67 @@
+name: KBNews
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ['.github/**']
+  schedule:
+    - cron: '8,23,38,53 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: kbnews-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      ready: ${{ steps.source.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: source
+        name: Prepare KBNews source
+        run: |
+          if [ -f KBNews-v5.zip ]; then
+            echo 'b2a5965ce9f20145f55bd3589fdd6c291c65ca3f519e13e792b3ce73573257ad  KBNews-v5.zip' | sha256sum --check
+            unzip -q KBNews-v5.zip -x '.github/*'
+          fi
+          if [ -f build.mjs ]; then echo 'ready=yes' >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/setup-node@v6
+        if: steps.source.outputs.ready == 'yes'
+        with:
+          node-version: '22'
+      - run: npm test
+        if: steps.source.outputs.ready == 'yes'
+      - uses: actions/cache@v5
+        if: steps.source.outputs.ready == 'yes'
+        with:
+          path: .models
+          key: opus-cpu-v1
+      - run: npm install --ignore-scripts --no-audit --no-fund
+        if: steps.source.outputs.ready == 'yes'
+      - run: npm run build
+        if: steps.source.outputs.ready == 'yes'
+        env:
+          SITE_URL: https://vlavita.github.io/kbnews/
+      - uses: actions/upload-pages-artifact@v4
+        if: steps.source.outputs.ready == 'yes'
+        with:
+          path: dist
+  deploy:
+    needs: build
+    if: needs.build.outputs.ready == 'yes'
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish
+        id: deployment
+        uses: actions/deploy-pages@v4
