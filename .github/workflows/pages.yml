@@ -3,7 +3,6 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths-ignore: ['.github/**']
   schedule:
     - cron: '8,23,38,53 * * * *'
 permissions:
@@ -34,6 +33,26 @@ jobs:
         if: steps.source.outputs.ready == 'yes'
         with:
           node-version: '22'
+      - name: Exclude ESPN Soccer and The Walrus from the catalog and feed requests
+        if: steps.source.outputs.ready == 'yes'
+        shell: python
+        run: |
+          import json
+          from pathlib import Path
+          p=Path("app/data/publications.json")
+          sources=[s for s in json.loads(p.read_text()) if s["id"] not in {"espn_soccer","thewalrus"}]
+          assert len(sources)==73 and sum(s["id"].startswith("espn_") for s in sources)==4
+          p.write_text(json.dumps(sources,ensure_ascii=False))
+          p=Path("server/routes.mjs")
+          routes=p.read_text().replace('thewalrus:"thewalrus.ca/feed/",','').replace('espn_soccer:"www.espn.com/espn/rss/soccer/news",','')
+          assert 'thewalrus:' not in routes and 'espn_soccer:' not in routes
+          p.write_text(routes)
+          p=Path("work/feed-test.mjs")
+          p.write_text(p.read_text().replace("ids.size,75","ids.size,73"))
+          p=Path("work/parser-test.mjs")
+          p.write_text(p.read_text().replace("mock.items.length,72","mock.items.length,70"))
+          p=Path("work/ui-test.mjs")
+          p.write_text(p.read_text().replace("length,74","length,72").replace("/74","/72").replace("/75","/73"))
       - run: npm test
         if: steps.source.outputs.ready == 'yes'
       - uses: actions/cache@v5
