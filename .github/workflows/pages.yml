@@ -1,6 +1,11 @@
 name: KBNews
 on:
   workflow_dispatch:
+    inputs:
+      step:
+        description: Timer sequence (leave at zero for manual refresh)
+        type: number
+        default: 0
   push:
     branches: [main]
   schedule:
@@ -11,8 +16,43 @@ concurrency:
   group: kbnews-pages
   cancel-in-progress: false
 jobs:
+  start:
+    if: github.repository == 'Vlavita/kbnews' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      epoch: ${{ steps.clock.outputs.epoch }}
+    steps:
+      - id: clock
+        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
+  timer:
+    # GitHub environment kbnews-15m has a 15-minute wait timer. No runner idles during the wait.
+    needs: start
+    if: github.event_name != 'workflow_dispatch' || inputs.step < 12
+    environment: kbnews-15m
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Schedule the next issue unless another refresh is waiting
+        env:
+          GH_TOKEN: ${{ github.token }}
+          START: ${{ needs.start.outputs.epoch }}
+          INDEX: ${{ inputs.step || 0 }}
+        run: |
+          set -euo pipefail
+          [[ "$START" =~ ^[0-9]+$ && "$INDEX" =~ ^[0-9]+$ ]] || exit 1
+          if (( $(date +%s) - START < 895 )); then
+            echo "::error::Set the kbnews-15m environment wait timer to 15 minutes"
+            exit 1
+          fi
+          pending=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pages.yml/runs?branch=main&per_page=10" --jq '[.workflow_runs[] | select(.status=="pending" or .status=="queued")] | length')
+          if (( pending == 0 )); then
+            gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main -f step="$((INDEX+1))"
+          fi
   build:
-    if: github.event.repository.private == false
+    needs: start
     runs-on: ubuntu-latest
     timeout-minutes: 40
     outputs:
@@ -55,19 +95,133 @@ jobs:
           p.write_text(p.read_text().replace("length,74","length,72").replace("/74","/72").replace("/75","/73"))
       - run: npm test
         if: steps.source.outputs.ready == 'yes'
-      - uses: actions/cache@v5
-        if: steps.source.outputs.ready == 'yes'
+      - uses: actions/setup-python@v6
         with:
-          path: .models
-          key: opus-cpu-v1
+          python-version: '3.12'
+      - id: weights
+        uses: actions/cache@v5
+        with:
+          key: kb-t5-base-5a49c01-ct2-4.9.4-v1
+          path: |
+            cpu
+            t5/spiece.model
+      - run: python -m pip install ctranslate2==4.9.4 sentencepiece==0.2.3
+      - name: Prepare the free T5 model once
+        if: steps.weights.outputs.cache-hit != 'true'
+        env:
+          OMP_NUM_THREADS: '3'
+          HF_HUB_OFFLINE: '1'
+        run: |
+          set -euo pipefail
+          python -m pip install 'torch==2.8.0+cpu' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install transformers==4.53.3 tokenizers==0.21.4 huggingface-hub==0.34.4
+          mkdir -p t5
+          for f in model.safetensors config.json spiece.model tokenizer_config.json special_tokens_map.json added_tokens.json; do
+            curl -fsSL --retry 3 --max-time 300 "https://huggingface.co/utrobinmv/t5_translate_en_ru_zh_base_200/resolve/5a49c01acfa050e7f507dd89b5ef44bbf84edfd8/$f" -o "t5/$f"
+          done
+          echo "7f6dc9bd519070d3f8711d3b443ed7746962c01ce3e617e5dd6394c5c971d845  t5/model.safetensors" | sha256sum -c -
+          echo "cbb5a7cb9508c44b13d02d3d08d46d5707b69b7bd9ee0b9453d43bd36f4246ed  t5/spiece.model" | sha256sum -c -
+          python - <<'PYTHON'
+          import ctranslate2
+          from transformers import T5Tokenizer
+          class Converter(ctranslate2.converters.TransformersConverter):
+           def load_model(self, cls, path, **kw):
+            kw["torch_dtype"]=kw.pop("dtype")
+            return cls.from_pretrained(path,**kw)
+           def load_tokenizer(self, cls, path, **kw):
+            return T5Tokenizer.from_pretrained(path,**kw)
+          c=Converter('t5',low_cpu_mem_usage=False)
+          c.convert('cpu',quantization='int8',force=True)
+          PYTHON
+      - name: Install translation code for the archived site
+        run: |
+          cat > translate.py <<'PYTHON'
+          import html,json,sys
+          import ctranslate2,sentencepiece
+          sp=sentencepiece.SentencePieceProcessor(model_file="t5/spiece.model")
+          model=ctranslate2.Translator("cpu",device="cpu",compute_type="int8",intra_threads=3,inter_threads=1)
+          def encode(text):
+              text=html.unescape(text).translate(str.maketrans("’‘“”", "\x27\x27\x22\x22"))
+              return sp.encode("translate to ru: "+text,out_type=str)+["</s>"]
+          rows=json.load(sys.stdin)
+          tokens=[encode(text) for text in rows]
+          outputs=model.translate_batch(tokens,max_batch_size=10,beam_size=3,max_decoding_length=175)
+          print("KB_T5_RESULT=",end="")
+          json.dump([sp.decode(x.hypotheses[0]).strip() for x in outputs],sys.stdout,ensure_ascii=False)
+          PYTHON
+          cat > batch.mjs <<'JS'
+          import {spawnSync} from 'node:child_process';
+          import {edition} from './server/edition.mjs';
+          function t5(texts){
+            const child=spawnSync('python',['translate.py'],{input:JSON.stringify(texts),encoding:'utf8',timeout:540000});
+            if(child.status!==0) throw Error(child.stderr||String(child.error));
+            const result=JSON.parse(child.stdout.split('KB_T5_RESULT=').at(-1));
+            if(result.length!==texts.length||!/школ|Лондон/i.test(result[0])) throw Error('T5 self-test failed');
+            return result.slice(1);
+          }
+          let spanish;
+          async function toEnglish(text) {
+            if(!spanish){
+              const {env,pipeline}=await import('@huggingface/transformers');
+              env.cacheDir='.models';env.allowLocalModels=false;
+              spanish=await pipeline('translation','Xenova/opus-mt-es-en',{dtype:'q8',device:'cpu',session_options:{intraOpNumThreads:2}});
+            }
+            return (await spanish(text,{max_new_tokens:180,num_beams:1}))[0].translation_text.trim();
+          }
+          export async function publish(catalog,fresh,prior,run=t5,bridge=toEnglish){
+            if(!fresh.items.length)throw Error('No live news');
+            const langs=new Map(catalog.map(s=>[s.id,s.lang]));
+            const key=(a,f)=>langs.get(a.source)+'\n'+a[f];
+            const fields=['title','description'],done=new Map(),legacy=new Map();
+            for(const a of prior?.items||[])for(const f of fields){
+              if(a[f]&&a.ru?.[f])(a.t5?.includes(f)?done:legacy).set(key(a,f),a.ru[f]);
+            }
+            const todo=new Set(),migrate=new Set();
+            const previous=(prior?.items||[]).filter(a=>fresh.failed.includes(a.source));
+            for(const a of [...fresh.items,...previous])for(const f of fields){
+              const k=key(a,f);
+              if(a[f]&&langs.get(a.source)!=='ru'&&!done.has(k))
+                (legacy.has(k)?migrate:todo).add(k);
+            }
+            // Prefer new stories and gradually replace translations from the previous engine.
+            const queue=[...todo,...migrate].slice(0,160);
+            const keys=[],texts=['The president opened a new school in London.'];
+            for(const k of queue){
+              const i=k.indexOf('\n'),lang=k.slice(0,i),s=k.slice(i+1);
+              let text=s;
+              if(lang==='es'){
+                try{text=await bridge(s)}catch{continue}
+              }else if(lang!=='en')continue;
+              if(text){keys.push(k);texts.push(text)}
+            }
+            if(keys.length){
+              const out=run(texts);
+              out.forEach((s,i)=>{if(s&&/[а-яё]/i.test(s))done.set(keys[i],s)});
+            }
+            const lookup=async(lang,s)=>done.get(lang+'\n'+s)||legacy.get(lang+'\n'+s);
+            const data=await edition(catalog,fresh,{items:previous.map(a=>({...a,ru:undefined}))},lookup);
+            for(const a of data.items)a.t5=fields.filter(f=>a.ru?.[f]&&done.has(key(a,f)));
+            console.log('T5 fields',data.items.reduce((n,a)=>n+a.t5.length,0),'queued',keys.length);
+            return data;
+          }
+          JS
+          python - <<'PYTHON'
+          from pathlib import Path
+          p=Path('build.mjs')
+          s=p.read_text()
+          s=s[:s.index('const {env,pipeline}')]+"import {publish} from './batch.mjs';\n"+s[s.index('async function previous'):]
+          s=s.replace('edition(catalog,fresh,prior,translate)', 'publish(catalog,fresh,prior)')
+          assert 'await publish(' in s
+          p.write_text(s)
+          PYTHON
       - run: npm install --ignore-scripts --no-audit --no-fund
-        if: steps.source.outputs.ready == 'yes'
       - run: npm run build
-        if: steps.source.outputs.ready == 'yes'
         env:
           SITE_URL: https://vlavita.github.io/kbnews/
+      - name: Build KBNews sidebar when installed
+        run: |
+          if [ -f sidebar-build.mjs ]; then node sidebar-build.mjs; fi
       - uses: actions/upload-pages-artifact@v4
-        if: steps.source.outputs.ready == 'yes'
         with:
           path: dist
   deploy:
