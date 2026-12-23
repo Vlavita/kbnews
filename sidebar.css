@@ -40,7 +40,33 @@
 .kb-explain{font-size:.73rem;margin-top:5px}
 .kb-label{font-size:.82rem;color:var(--soft);margin:10px 0 3px;border-top:1px solid var(--rule);padding-top:8px}
 .kb-clock time{font-weight:500}
-@media(min-width:1230px){#column #stream{max-width:none}}
+:root{
+ --kb-nav:3.5rem;
+ --kb-under-nav:calc(var(--top) + var(--kb-nav) + 16px);
+ scroll-padding-top:var(--kb-under-nav);
+}
+#bar{
+ position:sticky;
+ top:var(--top);
+ z-index:2;
+ background:var(--bg);
+ height:var(--kb-nav);
+ padding-block:0;
+ overflow-y:hidden;
+ scrollbar-width:thin;
+}
+@media(min-width:1230px){
+ #column #stream{max-width:none}
+ #rail{
+  position:sticky;
+  top:var(--kb-under-nav);
+  max-height:calc(100vh - var(--kb-under-nav) - 32px);
+  max-height:calc(100dvh - var(--kb-under-nav) - 32px);
+  overflow-y:auto;
+  overscroll-behavior-y:contain;
+  scrollbar-width:thin;
+ }
+}
 @media(max-width:1229px){
  #layout{display:block}
  #rail{margin-top:0}
